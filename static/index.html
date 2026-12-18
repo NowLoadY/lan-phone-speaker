@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#FAF8F6" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<title>局域网手机音响</title>
+<style>
+  :root {
+    --bg: #FAF8F6; --panel: #FCFAF8; --ctrl: #ECE8E4; --line: #DFD9D3;
+    --ink: #241F1D; --body: #48403C; --muted: #7A706B;
+    --blue: #226CE0; --blue-hover: #1F61C8; --stop: #843E3E;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; background: var(--bg); }
+  body {
+    margin: 0; min-height: 100dvh; color: var(--body);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex; align-items: center; justify-content: center; padding: 16px;
+  }
+  .card {
+    width: 100%; max-width: 400px; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 18px; padding: 20px;
+  }
+  .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  h1 { margin: 0; font-size: 19px; color: var(--ink); font-weight: 700; }
+  .state {
+    font-size: 12px; padding: 4px 10px; border-radius: 999px;
+    background: var(--ctrl); color: var(--body); white-space: nowrap;
+  }
+  .state.ok { background: #E6F0FD; color: #1F61C8; }
+  .state.warn { background: #FEF3C7; color: #92400E; }
+  .state.err { background: #FDECEC; color: var(--stop); }
+  .sink { margin: 8px 0 14px; font-size: 13px; color: var(--muted); }
+  canvas {
+    width: 100%; height: 84px; display: block; border-radius: 12px; cursor: pointer;
+    background: var(--bg); border: 1px solid var(--line); margin-bottom: 14px;
+  }
+  .btn {
+    width: 100%; padding: 14px; border: 0; border-radius: 12px; cursor: pointer;
+    font-size: 16px; font-weight: 600; color: #fff; background: var(--blue);
+  }
+  .btn:active { background: var(--blue-hover); }
+  .btn.playing { background: var(--stop); }
+  .row { display: flex; align-items: center; gap: 10px; margin-top: 14px; font-size: 14px; }
+  .row input[type="range"] { flex: 1; accent-color: var(--blue); }
+  .mute {
+    border: 1px solid var(--line); background: var(--ctrl); color: var(--body);
+    border-radius: 8px; padding: 5px 10px; font-size: 12px; cursor: pointer;
+  }
+  .seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 10px; }
+  .seg button {
+    padding: 8px 4px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--bg); color: var(--body); font-size: 13px; cursor: pointer;
+  }
+  .seg button.active { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: 600; }
+  .meta {
+    display: flex; justify-content: space-between; margin-top: 14px; padding-top: 12px;
+    border-top: 1px solid var(--line); font-size: 12px; color: var(--muted);
+  }
+  details { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; font-size: 13px; }
+  summary { cursor: pointer; color: var(--blue); font-weight: 600; list-style: none; }
+  summary::-webkit-details-marker { display: none; }
+  .qr-wrap { text-align: center; margin-top: 12px; }
+  .qr-wrap img { width: 180px; height: 180px; background: #fff; padding: 8px; border-radius: 12px; border: 1px solid var(--line); }
+  .urls { margin-top: 8px; font-family: monospace; font-size: 12px; color: var(--muted); line-height: 1.6; }
+
+  body.zen { padding: 0; overflow: hidden; }
+  body.zen .card {
+    position: fixed; inset: 0; max-width: none; width: 100%; height: 100%;
+    padding: 0; border: 0; border-radius: 0; background: var(--bg);
+  }
+  body.zen .card > :not(canvas) { display: none; }
+  body.zen canvas { width: 100%; height: 100%; margin: 0; border: 0; border-radius: 0; }
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="top">
+    <h1>局域网手机音响</h1>
+    <span id="state" class="state">○ 未连接</span>
+  </div>
+  <div id="sink" class="sink">正在读取电脑音频输出…</div>
+
+  <canvas id="viz" title="点击进入真全屏纯波形模式" aria-label="音频波形，点击切换全屏纯波形模式"></canvas>
+
+  <button id="toggle" class="btn">开始收听电脑音频</button>
+
+  <div class="row">
+    <button id="mute" class="mute" type="button">静音</button>
+    <input id="vol" type="range" min="0" max="150" value="100" aria-label="音量" />
+    <span id="volVal" style="width:40px;text-align:right;">100%</span>
+  </div>
+
+  <div class="seg" id="lat" role="group" aria-label="缓冲延迟">
+    <button data-ms="40">极速 40ms</button>
+    <button data-ms="80" class="active">均衡 80ms</button>
+    <button data-ms="140">稳定 140ms</button>
+  </div>
+
+  <div class="meta">
+    <span id="buf">缓冲 -- ms</span>
+    <span id="kbps">速率 -- kbps</span>
+    <span id="eng">48kHz PCM</span>
+  </div>
+
+  <details id="qrPanel">
+    <summary>▸ 展开扫码二维码（其他手机直接扫码加入）</summary>
+    <div class="qr-wrap">
+      <img src="/qr.svg" alt="局域网接入二维码" />
+      <div id="urls" class="urls"></div>
+    </div>
+  </details>
+</main>
+
+<script>
+const RATE = 48000, CH = 2, TAU = Math.PI * 2;
+const WAVE_SAMPLES = 22, WAVE_INTERVAL = 0.035;
+
+// 连续环形缓冲核心（支持 ±0.3% 自适应时钟漂移平滑与欠载淡出防咔哒声）
+function makeRingCore(targetMs) {
+  const CAP = 32768, MASK = CAP - 1;
+  const L = new Float32Array(CAP), R = new Float32Array(CAP);
+  let wIdx = 0, rPos = 0, primed = false, lastL = 0, lastR = 0;
+  let targetFrames = Math.round(RATE * targetMs / 1000);
+  return {
+    setTargetMs(ms) { targetFrames = Math.round(RATE * ms / 1000); },
+    push(ab) {
+      const s16 = new Int16Array(ab);
+      const n = s16.length >> 1;
+      if (n <= 0) return;
+      if (wIdx - rPos > CAP - n - 1024) rPos = wIdx - targetFrames;
+      for (let i = 0, j = 0; i < n; i++, j += 2) {
+        const idx = (wIdx + i) & MASK;
+        L[idx] = s16[j] / 32768;
+        R[idx] = s16[j + 1] / 32768;
+      }
+      wIdx += n;
+    },
+    pull(outL, outR) {
+      const n = outL.length;
+      const avail = wIdx - rPos;
+      if (!primed) {
+        if (avail >= targetFrames) primed = true;
+        else { outL.fill(0); outR.fill(0); return avail; }
+      }
+      if (avail < n + 2) {
+        for (let i = 0; i < n; i++) {
+          lastL *= 0.92; lastR *= 0.92;
+          outL[i] = lastL; outR[i] = lastR;
+        }
+        primed = false;
+        return 0;
+      }
+      const err = avail - targetFrames;
+      const step = 1 + Math.max(-0.003, Math.min(0.003, err / (RATE * 2)));
+      for (let i = 0; i < n; i++) {
+        const i0 = Math.floor(rPos), f = rPos - i0;
+        const a = i0 & MASK, b = (i0 + 1) & MASK;
+        lastL = L[a] + (L[b] - L[a]) * f;
+        lastR = R[a] + (R[b] - R[a]) * f;
+        outL[i] = lastL;
+        outR[i] = lastR;
+        rPos += step;
+      }
+      return wIdx - rPos;
+    }
+  };
+}
+
+// AudioWorklet 处理器源码（安全上下文优先使用独立音频线程）
+const WORKLET_SRC = `
+const RATE = ${RATE};
+const makeRingCore = ${makeRingCore.toString()};
+class RingPlayer extends AudioWorkletProcessor {
+  constructor(opt) {
+    super();
+    this.core = makeRingCore((opt.processorOptions && opt.processorOptions.targetMs) || 80);
+    this.tick = 0;
+    this.port.onmessage = (e) => {
+      const d = e.data;
+      if (d instanceof ArrayBuffer) this.core.push(d);
+      else if (d && d.targetMs) this.core.setTargetMs(d.targetMs);
+    };
+  }
+  process(_in, outputs) {
+    const out = outputs[0];
+    if (!out || out.length < 2) return true;
+    const avail = this.core.pull(out[0], out[1]);
+    if (++this.tick >= 120) {
+      this.tick = 0;
+      this.port.postMessage({ bufMs: Math.max(0, Math.round(avail * 1000 / RATE)) });
+    }
+    return true;
+  }
+}
+registerProcessor('ring-player', RingPlayer);
+`;
+
+let ctx, srcNode, gain, limiter, analyser, ws, running = false;
+let targetMs = 80, ringCore = null, workletUrl = null;
+let bytesAcc = 0, lastStat = performance.now(), savedVol = 100, wakeLock, retryTimer;
+
+const waveHistory = new Float32Array(WAVE_SAMPLES);
+let lastFrameTime = performance.now() / 1000, sampleAccum = 0, smoothAmp = 0, timeBuf = null;
+
+const $ = (id) => document.getElementById(id);
+const canvas = $('viz');
+const ctx2d = canvas.getContext('2d');
+
+if (location.pathname === '/qr') $('qrPanel').open = true;
+
+function resizeCanvas() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const r = canvas.getBoundingClientRect();
+  canvas.width = Math.max(1, Math.round(r.width * dpr));
+  canvas.height = Math.max(1, Math.round(r.height * dpr));
+  ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+async function enterZen() {
+  document.body.classList.add('zen');
+  const el = document.documentElement;
+  const req = el.requestFullscreen || el.webkitRequestFullscreen;
+  if (req) { try { await req.call(el, { navigationUI: 'hide' }); } catch (_) {} }
+  resizeCanvas();
+}
+async function exitZen() {
+  document.body.classList.remove('zen');
+  const exit = document.exitFullscreen || document.webkitExitFullscreen;
+  if ((document.fullscreenElement || document.webkitFullscreenElement) && exit) {
+    try { await exit.call(document); } catch (_) {}
+  }
+  resizeCanvas();
+}
+canvas.addEventListener('click', () => document.body.classList.contains('zen') ? exitZen() : enterZen());
+document.addEventListener('fullscreenchange', () => {
+  if (!document.fullscreenElement && document.body.classList.contains('zen')) document.body.classList.remove('zen');
+  resizeCanvas();
+});
+
+function setState(text, cls) {
+  $('state').textContent = text;
+  $('state').className = 'state' + (cls ? ' ' + cls : '');
+}
+
+async function pollStatus() {
+  try {
+    const r = await fetch('/api/status');
+    if (!r.ok) return;
+    const d = await r.json();
+    $('sink').textContent = `音源：${d.active_sink || '未知'} · 在线 ${d.clients} 台`;
+    if (d.urls) $('urls').innerHTML = d.urls.map(u => `${u.url} (${u.iface})`).join('<br>');
+  } catch (_) {}
+}
+pollStatus();
+setInterval(pollStatus, 3000);
+
+function applyVol(v) {
+  $('vol').value = v;
+  $('volVal').textContent = v + '%';
+  $('mute').textContent = v === 0 ? '恢复' : '静音';
+  if (gain) gain.gain.value = v / 100;
+}
+$('vol').oninput = () => applyVol(Number($('vol').value));
+$('mute').onclick = () => {
+  const cur = Number($('vol').value);
+  if (cur > 0) { savedVol = cur; applyVol(0); }
+  else applyVol(savedVol || 100);
+};
+
+$('lat').onclick = (e) => {
+  const b = e.target.closest('button[data-ms]');
+  if (!b) return;
+  $('lat').querySelectorAll('button').forEach(x => x.classList.remove('active'));
+  b.classList.add('active');
+  targetMs = Number(b.dataset.ms);
+  if (ringCore) ringCore.setTargetMs(targetMs);
+  if (srcNode && srcNode.port) srcNode.port.postMessage({ targetMs });
+};
+
+function onPcm(ab) {
+  if (!ctx || !running) return;
+  if (ctx.state === 'suspended') ctx.resume();
+  bytesAcc += ab.byteLength;
+  if (srcNode && srcNode.port) srcNode.port.postMessage(ab, [ab]);
+  else if (ringCore) ringCore.push(ab);
+
+  const t = performance.now();
+  if (t - lastStat >= 500) {
+    $('kbps').textContent = `速率 ${Math.round((bytesAcc * 8) / (t - lastStat))} kbps`;
+    bytesAcc = 0; lastStat = t;
+  }
+}
+
+function connect() {
+  if (!running) return;
+  setState('◔ 连接中', 'warn');
+  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => { setState('● 播放中', 'ok'); pollStatus(); };
+  ws.onmessage = (e) => { if (e.data instanceof ArrayBuffer) onPcm(e.data); };
+  ws.onerror = () => setState('✕ 连接异常', 'err');
+  ws.onclose = () => {
+    if (running) { setState('◔ 重连中', 'warn'); retryTimer = setTimeout(connect, 1000); }
+    else setState('○ 已停止', '');
+  };
+}
+
+function getRawAudioLevel() {
+  if (!running || !analyser) return 0;
+  if (!timeBuf || timeBuf.length !== analyser.fftSize) timeBuf = new Float32Array(analyser.fftSize);
+  analyser.getFloatTimeDomainData(timeBuf);
+  let sum = 0;
+  for (let i = 0; i < timeBuf.length; i++) sum += timeBuf[i] * timeBuf[i];
+  return Math.min(1, Math.sqrt(sum / timeBuf.length) * 2.2);
+}
+
+function strokeSmoothCurve(pts, color, width) {
+  if (pts.length < 2) return;
+  ctx2d.strokeStyle = color;
+  ctx2d.lineWidth = width;
+  ctx2d.lineCap = 'round';
+  ctx2d.lineJoin = 'round';
+  ctx2d.beginPath();
+  ctx2d.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length - 1; i++) {
+    const mx = (pts[i][0] + pts[i + 1][0]) * 0.5;
+    const my = (pts[i][1] + pts[i + 1][1]) * 0.5;
+    ctx2d.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
+  }
+  const last = pts[pts.length - 1];
+  ctx2d.lineTo(last[0], last[1]);
+  ctx2d.stroke();
+}
+
+function draw() {
+  requestAnimationFrame(draw);
+  const now = performance.now() / 1000;
+  const dt = Math.min(0.1, Math.max(0, now - lastFrameTime));
+  lastFrameTime = now;
+
+  const r = canvas.getBoundingClientRect();
+  const w = r.width, h = r.height;
+  if (w <= 0 || h <= 0) return;
+
+  const rawLevel = getRawAudioLevel();
+  const targetAmp = rawLevel < 0.015 ? 0 : Math.min(1, Math.sqrt(rawLevel) * 1.5);
+  const tau = targetAmp > smoothAmp ? 0.025 : 0.11;
+  smoothAmp += (targetAmp - smoothAmp) * (1 - Math.exp(-dt / tau));
+
+  if (!running) {
+    waveHistory.fill(0); smoothAmp = 0; sampleAccum = 0;
+  } else {
+    sampleAccum += dt;
+    while (sampleAccum >= WAVE_INTERVAL) {
+      sampleAccum -= WAVE_INTERVAL;
+      waveHistory.copyWithin(0, 1);
+      const prev = waveHistory[WAVE_SAMPLES - 2];
+      waveHistory[WAVE_SAMPLES - 1] = prev + (smoothAmp - prev) * 0.65;
+    }
+  }
+  const subShift = sampleAccum / WAVE_INTERVAL;
+
+  let maxHist = 0;
+  for (let i = 0; i < WAVE_SAMPLES; i++) if (waveHistory[i] > maxHist) maxHist = waveHistory[i];
+
+  ctx2d.fillStyle = '#FAF8F6';
+  ctx2d.fillRect(0, 0, w, h);
+
+  const zen = document.body.classList.contains('zen');
+  const padX = zen ? Math.min(48, w * 0.07) : 14;
+  const spanW = Math.max(10, w - padX * 2);
+  const baseline = h * 0.5;
+  const maxDev = zen ? Math.min(h * 0.28, 130) : Math.max(6, h * 0.42);
+  const scale = zen ? 1.8 : 1.0;
+  const renderPts = zen ? Math.min(200, Math.max(120, Math.round(spanW / 4))) : 96;
+
+  const animPhase = now * 8.0;
+  const mainPts = [], subPts = [];
+  const maxSpan = WAVE_SAMPLES - 2;
+
+  for (let i = 0; i < renderPts; i++) {
+    const t = i / (renderPts - 1);
+    const x = padX + t * spanW;
+    const pos = t * maxSpan + subShift;
+    const i0 = Math.min(WAVE_SAMPLES - 2, Math.floor(pos));
+    const smoothFrac = (1 - Math.cos((pos - i0) * Math.PI)) * 0.5;
+    const env = waveHistory[i0] + (waveHistory[i0 + 1] - waveHistory[i0]) * smoothFrac;
+
+    const win = Math.pow(Math.max(0, Math.sin(t * Math.PI)), 0.75);
+    const waveMain = Math.sin(t * 2.4 * TAU - animPhase) * 0.78 + Math.sin(t * 4.8 * TAU - animPhase * 1.3) * 0.22;
+    mainPts.push([x, baseline + waveMain * env * win * maxDev]);
+
+    if (maxHist > 0.05) {
+      const waveSub = Math.sin(t * 2.4 * TAU - animPhase + 1.2) * 0.70 + Math.sin(t * 4.8 * TAU - animPhase * 1.3 + 2.0) * 0.20;
+      subPts.push([x, baseline + waveSub * env * win * (maxDev * 0.60)]);
+    }
+  }
+
+  if (!running) { strokeSmoothCurve(mainPts, '#D2CCC6', 1.8 * scale); return; }
+  if (maxHist > 0.08) strokeSmoothCurve(mainPts, 'rgba(34, 108, 224, 0.14)', 4.2 * scale);
+  if (subPts.length) strokeSmoothCurve(subPts, 'rgba(34, 108, 224, 0.35)', 1.3 * scale);
+  strokeSmoothCurve(mainPts, '#226CE0', 2.0 * scale);
+}
+draw();
+
+async function createStreamNode() {
+  if (ctx.audioWorklet) {
+    try {
+      workletUrl = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'application/javascript' }));
+      await ctx.audioWorklet.addModule(workletUrl);
+      const node = new AudioWorkletNode(ctx, 'ring-player', {
+        numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
+        processorOptions: { targetMs }
+      });
+      node.port.onmessage = (e) => {
+        if (e.data && typeof e.data.bufMs === 'number') $('buf').textContent = `缓冲 ${e.data.bufMs} ms`;
+      };
+      $('eng').textContent = 'Worklet · 48k';
+      return node;
+    } catch (_) {}
+  }
+  // 局域网纯 HTTP 回退：同款连续环形缓冲 + 自适应时钟平滑
+  ringCore = makeRingCore(targetMs);
+  const node = ctx.createScriptProcessor(1024, 0, 2);
+  let tick = 0;
+  node.onaudioprocess = (e) => {
+    const avail = ringCore.pull(e.outputBuffer.getChannelData(0), e.outputBuffer.getChannelData(1));
+    if (++tick >= 20) {
+      tick = 0;
+      $('buf').textContent = `缓冲 ${Math.max(0, Math.round(avail * 1000 / RATE))} ms`;
+    }
+  };
+  $('eng').textContent = 'Ring · 48k';
+  return node;
+}
+
+$('toggle').onclick = async () => {
+  if (running) {
+    running = false;
+    clearTimeout(retryTimer);
+    if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+    if (srcNode) { try { srcNode.disconnect(); } catch (_) {} srcNode = null; }
+    if (ctx) { try { ctx.close(); } catch (_) {} ctx = null; }
+    if (workletUrl) { URL.revokeObjectURL(workletUrl); workletUrl = null; }
+    ringCore = gain = limiter = analyser = null;
+    try { if (wakeLock) { wakeLock.release(); wakeLock = null; } } catch (_) {}
+    $('toggle').textContent = '开始收听电脑音频';
+    $('toggle').classList.remove('playing');
+    $('buf').textContent = '缓冲 -- ms';
+    $('kbps').textContent = '速率 -- kbps';
+    $('eng').textContent = '48kHz PCM';
+    setState('○ 已停止', '');
+    return;
+  }
+  running = true;
+  ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: RATE, latencyHint: 'interactive' });
+  await ctx.resume();
+
+  srcNode = await createStreamNode();
+  gain = ctx.createGain();
+  gain.gain.value = Number($('vol').value) / 100;
+
+  // 防削波峰值限幅器：正常响度透明直通，超 0 dBFS 柔和压限防手机外放破音
+  limiter = ctx.createDynamicsCompressor();
+  limiter.threshold.value = -1.5;
+  limiter.knee.value = 3;
+  limiter.ratio.value = 20;
+  limiter.attack.value = 0.002;
+  limiter.release.value = 0.08;
+
+  analyser = ctx.createAnalyser();
+  analyser.fftSize = 256;
+
+  srcNode.connect(gain);
+  gain.connect(limiter);
+  limiter.connect(analyser);
+  analyser.connect(ctx.destination);
+
+  $('toggle').textContent = '停止收听';
+  $('toggle').classList.add('playing');
+  try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (_) {}
+  connect();
+};
+</script>
+</body>
+</html>
