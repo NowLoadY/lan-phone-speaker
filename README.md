@@ -1,11 +1,11 @@
 # lan-phone-speaker
 
-Turn any phone or tablet on the same LAN into a wireless speaker for Linux (PipeWire). No mobile app required—scan the QR code in your browser to listen. It automatically follows your PC's active audio output and supports multiple devices at once.
+Turn any phone or tablet on the same LAN into a wireless speaker for your computer. No mobile app required—scan the QR code in your browser to listen. It automatically follows your computer's active audio output and supports multiple devices at once.
 
 ## Requirements
 
-- Linux with PipeWire (`pw-record`, `wpctl`)
 - Python 3.9+
+- PipeWire (`pw-record`, `wpctl`) *(current audio backend)*
 
 ## Usage
 
@@ -25,4 +25,4 @@ pip install -r requirements.txt
 
 - Tap the waveform to toggle fullscreen waveform mode.
 - Expand the QR panel at the bottom of the page to share with other devices without interrupting playback.
-- Run `./start.sh --virtual-sink` if you want audio to play only on connected phones while keeping PC speakers silent.
+- Run `./start.sh --virtual-sink` if you want audio to play only on connected phones while keeping your computer speakers silent.
