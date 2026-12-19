@@ -118,25 +118,41 @@
 const RATE = 48000, CH = 2, TAU = Math.PI * 2;
 const WAVE_SAMPLES = 22, WAVE_INTERVAL = 0.035;
 
-// 连续环形缓冲核心（支持 ±0.3% 自适应时钟漂移平滑与欠载淡出防咔哒声）
-function makeRingCore(targetMs) {
+// 连续环形缓冲核心（支持硬件采样率自动对齐、自适应时钟漂移平滑、上限裁剪与防咔哒声淡入淡出）
+function makeRingCore(targetMs, outRate) {
   const CAP = 32768, MASK = CAP - 1;
   const L = new Float32Array(CAP), R = new Float32Array(CAP);
-  let wIdx = 0, rPos = 0, primed = false, lastL = 0, lastR = 0;
+  const baseStep = RATE / (outRate || RATE);
+  let wIdx = 0, rPos = 0, primed = false, lastL = 0, lastR = 0, xfade = 0;
   let targetFrames = Math.round(RATE * targetMs / 1000);
+  let maxFrames = Math.max(targetFrames * 2, targetFrames + Math.round(RATE * 0.05));
+  const trimExcess = () => {
+    if (wIdx - rPos > maxFrames) {
+      rPos = wIdx - targetFrames;
+      xfade = 128;
+    }
+  };
   return {
-    setTargetMs(ms) { targetFrames = Math.round(RATE * ms / 1000); },
+    setTargetMs(ms) {
+      targetFrames = Math.round(RATE * ms / 1000);
+      maxFrames = Math.max(targetFrames * 2, targetFrames + Math.round(RATE * 0.05));
+      trimExcess();
+    },
     push(ab) {
       const s16 = new Int16Array(ab);
       const n = s16.length >> 1;
       if (n <= 0) return;
-      if (wIdx - rPos > CAP - n - 1024) rPos = wIdx - targetFrames;
+      if (wIdx - rPos > CAP - n - 1024) {
+        rPos = wIdx - targetFrames;
+        xfade = 128;
+      }
       for (let i = 0, j = 0; i < n; i++, j += 2) {
         const idx = (wIdx + i) & MASK;
         L[idx] = s16[j] / 32768;
         R[idx] = s16[j + 1] / 32768;
       }
       wIdx += n;
+      trimExcess();
     },
     pull(outL, outR) {
       const n = outL.length;
@@ -145,7 +161,11 @@ function makeRingCore(targetMs) {
         if (avail >= targetFrames) primed = true;
         else { outL.fill(0); outR.fill(0); return avail; }
       }
-      if (avail < n + 2) {
+      const err = avail - targetFrames;
+      const maxAdj = Math.abs(err) > RATE * 0.02 ? 0.015 : 0.003;
+      const adj = Math.max(-maxAdj, Math.min(maxAdj, err / (RATE * 1.5)));
+      const step = baseStep * (1 + adj);
+      if (avail < Math.ceil(n * step) + 2) {
         for (let i = 0; i < n; i++) {
           lastL *= 0.92; lastR *= 0.92;
           outL[i] = lastL; outR[i] = lastR;
@@ -153,15 +173,20 @@ function makeRingCore(targetMs) {
         primed = false;
         return 0;
       }
-      const err = avail - targetFrames;
-      const step = 1 + Math.max(-0.003, Math.min(0.003, err / (RATE * 2)));
       for (let i = 0; i < n; i++) {
         const i0 = Math.floor(rPos), f = rPos - i0;
         const a = i0 & MASK, b = (i0 + 1) & MASK;
-        lastL = L[a] + (L[b] - L[a]) * f;
-        lastR = R[a] + (R[b] - R[a]) * f;
-        outL[i] = lastL;
-        outR[i] = lastR;
+        let sL = L[a] + (L[b] - L[a]) * f;
+        let sR = R[a] + (R[b] - R[a]) * f;
+        if (xfade > 0) {
+          const mix = (128 - xfade) / 128;
+          sL = lastL + (sL - lastL) * mix;
+          sR = lastR + (sR - lastR) * mix;
+          xfade--;
+        }
+        lastL = sL; lastR = sR;
+        outL[i] = sL;
+        outR[i] = sR;
         rPos += step;
       }
       return wIdx - rPos;
@@ -176,7 +201,8 @@ const makeRingCore = ${makeRingCore.toString()};
 class RingPlayer extends AudioWorkletProcessor {
   constructor(opt) {
     super();
-    this.core = makeRingCore((opt.processorOptions && opt.processorOptions.targetMs) || 80);
+    const po = opt.processorOptions || {};
+    this.core = makeRingCore(po.targetMs || 80, po.outRate || sampleRate);
     this.tick = 0;
     this.port.onmessage = (e) => {
       const d = e.data;
@@ -188,7 +214,7 @@ class RingPlayer extends AudioWorkletProcessor {
     const out = outputs[0];
     if (!out || out.length < 2) return true;
     const avail = this.core.pull(out[0], out[1]);
-    if (++this.tick >= 120) {
+    if (++this.tick >= 60) {
       this.tick = 0;
       this.port.postMessage({ bufMs: Math.max(0, Math.round(avail * 1000 / RATE)) });
     }
@@ -284,7 +310,7 @@ $('lat').onclick = (e) => {
 
 function onPcm(ab) {
   if (!ctx || !running) return;
-  if (ctx.state === 'suspended') ctx.resume();
+  if (ctx.state !== 'running') { ctx.resume(); return; }
   bytesAcc += ab.byteLength;
   if (srcNode && srcNode.port) srcNode.port.postMessage(ab, [ab]);
   else if (ringCore) ringCore.push(ab);
@@ -415,7 +441,7 @@ async function createStreamNode() {
       await ctx.audioWorklet.addModule(workletUrl);
       const node = new AudioWorkletNode(ctx, 'ring-player', {
         numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
-        processorOptions: { targetMs }
+        processorOptions: { targetMs, outRate: ctx.sampleRate }
       });
       node.port.onmessage = (e) => {
         if (e.data && typeof e.data.bufMs === 'number') $('buf').textContent = `缓冲 ${e.data.bufMs} ms`;
@@ -424,13 +450,13 @@ async function createStreamNode() {
       return node;
     } catch (_) {}
   }
-  // 局域网纯 HTTP 回退：同款连续环形缓冲 + 自适应时钟平滑
-  ringCore = makeRingCore(targetMs);
-  const node = ctx.createScriptProcessor(1024, 0, 2);
+  // 局域网纯 HTTP 回退：同款连续环形缓冲 + 硬件采样率对齐 + 自适应时钟平滑
+  ringCore = makeRingCore(targetMs, ctx.sampleRate);
+  const node = ctx.createScriptProcessor(512, 0, 2);
   let tick = 0;
   node.onaudioprocess = (e) => {
     const avail = ringCore.pull(e.outputBuffer.getChannelData(0), e.outputBuffer.getChannelData(1));
-    if (++tick >= 20) {
+    if (++tick >= 12) {
       tick = 0;
       $('buf').textContent = `缓冲 ${Math.max(0, Math.round(avail * 1000 / RATE))} ms`;
     }

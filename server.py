@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """
-LAN Phone Speaker — PipeWire Live Audio Tap -> WebSocket PCM -> Phone Web Audio Player.
+LAN Phone Speaker — Live System Audio Tap -> WebSocket PCM -> Phone Web Audio Player.
+
+Backends:
+  - Linux: PipeWire (pw-record / wpctl)
+  - Windows: WASAPI Loopback (pure ctypes, zero extra binary dependencies)
 
 Default mode (follow-default):
   Transparently taps whatever audio output device the PC is currently using
   (HDMI, USB DAC, headphones, Bluetooth, etc.). Switching PC output devices
-  automatically follows without creating or modifying any PipeWire sink.
+  automatically follows without creating or modifying any audio sink.
 
-Optional virtual-sink mode (--virtual-sink):
+Optional virtual-sink mode (--virtual-sink, Linux PipeWire only):
   Creates a dedicated PipeWire virtual sink ("局域网手机音响") so audio plays
   only on connected phones while keeping PC speakers silent.
 """
@@ -23,17 +27,22 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Optional, Set
+from typing import Optional, Set, Union
 
 from aiohttp import web
+
+IS_WINDOWS = sys.platform == "win32"
+
+if IS_WINDOWS:
+    import win_audio
 
 VIRTUAL_SINK_NAME = "lan_phone_speaker"
 VIRTUAL_SINK_DESC = "局域网手机音响"
 SAMPLE_RATE = 48000
 CHANNELS = 2
 BYTES_PER_FRAME = CHANNELS * 2  # s16le stereo = 4 bytes/frame
-CHUNK_FRAMES = 960  # 20ms at 48kHz
-CHUNK_BYTES = CHUNK_FRAMES * BYTES_PER_FRAME  # 3840 bytes
+CHUNK_FRAMES = 480  # 10ms at 48kHz
+CHUNK_BYTES = CHUNK_FRAMES * BYTES_PER_FRAME  # 1920 bytes
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -42,26 +51,37 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 def get_lan_ips() -> list[tuple[str, str]]:
     """Return list of (interface, ipv4) suitable for LAN access."""
     ips: list[tuple[str, str]] = []
-    try:
-        out = subprocess.check_output(["ip", "-4", "-o", "addr", "show"], text=True, stderr=subprocess.DEVNULL)
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) < 4:
-                continue
-            iface = parts[1]
-            ip = parts[3].split("/")[0]
-            if (
-                ip.startswith(("127.", "169.254.", "28.0.0."))
-                or iface.lower().startswith(("lo", "docker", "br-", "veth", "virbr"))
-            ):
-                continue
-            ips.append((iface, ip))
-    except Exception:
+    if IS_WINDOWS:
+        try:
+            ips = win_audio.get_windows_lan_ips()
+        except Exception:
+            ips = []
+    else:
+        try:
+            out = subprocess.check_output(["ip", "-4", "-o", "addr", "show"], text=True, stderr=subprocess.DEVNULL)
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                iface = parts[1]
+                ip = parts[3].split("/")[0]
+                if (
+                    ip.startswith(("127.", "169.254.", "28.0.0."))
+                    or iface.lower().startswith(("lo", "docker", "br-", "veth", "virbr"))
+                ):
+                    continue
+                ips.append((iface, ip))
+        except Exception:
+            ips = []
+
+    if not ips:
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.connect(("8.8.8.8", 80))
-            ips.append(("default", s.getsockname()[0]))
+            ip = s.getsockname()[0]
             s.close()
+            if not ip.startswith(("127.", "169.254.")):
+                ips.append(("default", ip))
         except Exception:
             pass
 
@@ -103,8 +123,10 @@ def render_qr_text(url: str) -> str:
         return ""
 
 
-def get_default_sink_info() -> tuple[Optional[int], str]:
-    """Return (id, description) of the current default PipeWire Audio Sink."""
+def get_default_sink_info() -> tuple[Optional[Union[int, str]], str]:
+    """Return (id, description) of the current default audio output device."""
+    if IS_WINDOWS:
+        return win_audio.get_default_output_info()
     try:
         out = subprocess.check_output(
             ["wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"],
@@ -168,7 +190,7 @@ def create_virtual_sink(node_name: str, description: str) -> int:
         ids = find_pipewire_node_ids(node_name)
         if ids:
             return ids[-1]
-        subprocess.run(["sleep", "0.1"])
+        time.sleep(0.1)
     raise RuntimeError(f"PipeWire virtual sink '{node_name}' was not registered.")
 
 
@@ -177,15 +199,48 @@ class AudioBroadcaster:
         self.target_sink = target_sink  # None => follow current default sink automatically
         self.clients: Set[web.WebSocketResponse] = set()
         self.proc: Optional[asyncio.subprocess.Process] = None
+        self._win_cap = None
+        self._queue: Optional[asyncio.Queue[bytes]] = None
         self._task: Optional[asyncio.Task] = None
         self.virtual_sink_id: Optional[int] = None
-        self.prev_default_sink: Optional[int] = None
+        self.prev_default_sink: Optional[Union[int, str]] = None
 
     async def start(self) -> None:
+        if IS_WINDOWS:
+            loop = asyncio.get_running_loop()
+            self._queue = asyncio.Queue(maxsize=3)
+
+            def _enqueue(chunk: bytes) -> None:
+                if not self.clients or self._queue is None:
+                    return
+                if self._queue.full():
+                    try:
+                        self._queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    self._queue.put_nowait(chunk)
+                except asyncio.QueueFull:
+                    pass
+
+            def _on_chunk(chunk: bytes) -> None:
+                if self.clients:
+                    loop.call_soon_threadsafe(_enqueue, chunk)
+
+            self._win_cap = win_audio.WasapiLoopbackCapture(
+                sample_rate=SAMPLE_RATE,
+                channels=CHANNELS,
+                chunk_frames=CHUNK_FRAMES,
+                on_chunk=_on_chunk,
+            )
+            self._win_cap.start()
+            self._task = asyncio.create_task(self._pump_windows())
+            return
+
         cmd = [
             "pw-record",
             "--raw",
-            "--latency=20ms",
+            "--latency=10ms",
             f"--rate={SAMPLE_RATE}",
             f"--channels={CHANNELS}",
             "--format=s16",
@@ -202,33 +257,55 @@ class AudioBroadcaster:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        self._task = asyncio.create_task(self._pump())
+        self._task = asyncio.create_task(self._pump_pipewire())
 
-    async def _pump(self) -> None:
+    async def _broadcast(self, data: bytes) -> None:
+        if not self.clients:
+            return
+        targets = list(self.clients)
+        dead = []
+
+        async def _send_one(ws: web.WebSocketResponse) -> None:
+            if ws.closed:
+                dead.append(ws)
+                return
+            try:
+                await asyncio.wait_for(ws.send_bytes(data), timeout=0.04)
+            except Exception:
+                dead.append(ws)
+
+        if len(targets) == 1:
+            await _send_one(targets[0])
+        else:
+            await asyncio.gather(*(_send_one(ws) for ws in targets))
+        for ws in dead:
+            self.clients.discard(ws)
+
+    async def _pump_windows(self) -> None:
+        assert self._queue is not None
+        try:
+            while True:
+                data = await self._queue.get()
+                await self._broadcast(data)
+        except asyncio.CancelledError:
+            pass
+
+    async def _pump_pipewire(self) -> None:
         assert self.proc is not None and self.proc.stdout is not None
         reader = self.proc.stdout
         try:
             while True:
                 data = await reader.readexactly(CHUNK_BYTES)
-                if not self.clients:
-                    continue
-                dead = []
-                for ws in list(self.clients):
-                    if ws.closed:
-                        dead.append(ws)
-                        continue
-                    try:
-                        await asyncio.wait_for(ws.send_bytes(data), timeout=0.05)
-                    except Exception:
-                        dead.append(ws)
-                for ws in dead:
-                    self.clients.discard(ws)
+                await self._broadcast(data)
         except asyncio.IncompleteReadError:
             pass
         except asyncio.CancelledError:
             pass
 
     async def stop(self) -> None:
+        if self._win_cap is not None:
+            self._win_cap.stop()
+            self._win_cap = None
         if self._task:
             self._task.cancel()
             try:
@@ -243,7 +320,22 @@ class AudioBroadcaster:
                 self.proc.kill()
 
 
+def _format_sink_label(sink_id: Optional[Union[int, str]], desc: str) -> str:
+    if isinstance(sink_id, int):
+        return f"{desc} (id={sink_id})"
+    return desc
+
+
 async def run_server(args: argparse.Namespace) -> None:
+    if args.virtual_sink and IS_WINDOWS:
+        print(
+            "Error: --virtual-sink 目前仅支持 Linux PipeWire。\n"
+            "在 Windows 上若希望电脑静音且仅手机发声，可安装虚拟声卡（如 VB-Cable）并将其设为 Windows 默认输出，\n"
+            "然后直接运行本程序即可自动监听该虚拟声卡。",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     broadcaster = AudioBroadcaster(target_sink=None)
     logs: deque[str] = deque(maxlen=5)
     is_tty = sys.stdout.isatty()
@@ -269,13 +361,14 @@ async def run_server(args: argparse.Namespace) -> None:
     def render_dashboard() -> None:
         sink_id, sink_desc = get_default_sink_info()
         active_desc = VIRTUAL_SINK_DESC if args.virtual_sink else sink_desc
+        active_id = broadcaster.virtual_sink_id if args.virtual_sink else sink_id
         mode_label = "虚拟声卡（仅手机发声）" if args.virtual_sink else "自动跟随电脑当前输出"
         lines = []
         lines.append("================================================")
         lines.append("  🔊 局域网手机音响 (LAN Phone Speaker)")
         lines.append("================================================")
         lines.append(f"  模式：{mode_label}")
-        lines.append(f"  音源：{active_desc} (id={broadcaster.virtual_sink_id if args.virtual_sink else sink_id})")
+        lines.append(f"  音源：{_format_sink_label(active_id, active_desc)}")
         lines.append(f"  在线：{len(broadcaster.clients)} 台设备 | 48kHz 立体声无损 PCM")
         lines.append("")
         if qr_text:
@@ -312,7 +405,7 @@ async def run_server(args: argparse.Namespace) -> None:
         logs.append(f"[{time.strftime('%H:%M:%S')}] 已创建虚拟声卡 '{VIRTUAL_SINK_DESC}' (id={broadcaster.virtual_sink_id})")
     else:
         sink_id, sink_desc = get_default_sink_info()
-        logs.append(f"[{time.strftime('%H:%M:%S')}] 已开启音频监听，当前输出：{sink_desc} (id={sink_id})")
+        logs.append(f"[{time.strftime('%H:%M:%S')}] 已开启音频监听，当前输出：{_format_sink_label(sink_id, sink_desc)}")
 
     await broadcaster.start()
 
@@ -340,7 +433,13 @@ async def run_server(args: argparse.Namespace) -> None:
         })
 
     async def handle_ws(request: web.Request) -> web.WebSocketResponse:
-        ws = web.WebSocketResponse(heartbeat=15)
+        sock = request.transport.get_extra_info("socket") if request.transport else None
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        ws = web.WebSocketResponse(heartbeat=15, compress=False)
         await ws.prepare(request)
         broadcaster.clients.add(ws)
         add_log(f"设备已接入 {request.remote}（当前在线 {len(broadcaster.clients)} 台）")
@@ -374,7 +473,7 @@ async def run_server(args: argparse.Namespace) -> None:
                 cur_sink = get_default_sink_info()
                 if cur_sink != last_sink:
                     last_sink = cur_sink
-                    add_log(f"电脑输出已切换 -> {cur_sink[1]} (id={cur_sink[0]})")
+                    add_log(f"电脑输出已切换 -> {_format_sink_label(cur_sink[0], cur_sink[1])}")
         except asyncio.CancelledError:
             pass
 
@@ -382,11 +481,26 @@ async def run_server(args: argparse.Namespace) -> None:
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop_event.set)
+    if not IS_WINDOWS:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, stop_event.set)
+    else:
+        def _on_win_signal(_signum, _frame) -> None:
+            loop.call_soon_threadsafe(stop_event.set)
+
+        signal.signal(signal.SIGINT, _on_win_signal)
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, _on_win_signal)
 
     try:
-        await stop_event.wait()
+        if IS_WINDOWS:
+            while not stop_event.is_set():
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
+        else:
+            await stop_event.wait()
     finally:
         watcher_task.cancel()
         try:
@@ -408,10 +522,12 @@ async def run_server(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    if IS_WINDOWS:
+        win_audio.enable_ansi_console()
     parser = argparse.ArgumentParser(description="Turn any phone on LAN into a live speaker mirroring PC audio.")
     parser.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
-    parser.add_argument("--virtual-sink", action="store_true", help="Create a dedicated virtual sink (PC silent, phone only)")
+    parser.add_argument("--virtual-sink", action="store_true", help="Create a dedicated virtual sink (Linux PipeWire only)")
     parser.add_argument("--no-qr", action="store_true", help="Do not print terminal QR code")
     args = parser.parse_args()
     try:
