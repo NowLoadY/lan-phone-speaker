@@ -94,15 +94,15 @@
   </div>
 
   <div class="seg" id="lat" role="group" aria-label="缓冲延迟">
-    <button data-ms="40">极速 40ms</button>
-    <button data-ms="80" class="active">均衡 80ms</button>
-    <button data-ms="140">稳定 140ms</button>
+    <button data-ms="20" class="active">极速 20ms</button>
+    <button data-ms="60">均衡 60ms</button>
+    <button data-ms="120">稳定 120ms</button>
   </div>
 
   <div class="meta">
     <span id="buf">缓冲 -- ms</span>
     <span id="kbps">速率 -- kbps</span>
-    <span id="eng">48kHz PCM</span>
+    <span id="eng">WebRTC · Opus</span>
   </div>
 
   <details id="qrPanel">
@@ -224,9 +224,11 @@ class RingPlayer extends AudioWorkletProcessor {
 registerProcessor('ring-player', RingPlayer);
 `;
 
-let ctx, srcNode, gain, limiter, analyser, ws, running = false;
-let targetMs = 80, ringCore = null, workletUrl = null;
-let bytesAcc = 0, lastStat = performance.now(), savedVol = 100, wakeLock, retryTimer;
+let ctx, srcNode, mediaSrc, gain, limiter, analyser, ws, pc, rtcReceiver, audioEl, running = false;
+let targetMs = 20, ringCore = null, workletUrl = null, serverHasWebRTC = true;
+let bytesAcc = 0, lastStat = performance.now(), savedVol = 100, wakeLock, retryTimer, statsTimer, rtcTimeout;
+let prevRtcBytes = 0, prevRtcTime = 0, prevJbDelay = 0, prevJbCount = 0;
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 
 const waveHistory = new Float32Array(WAVE_SAMPLES);
 let lastFrameTime = performance.now() / 1000, sampleAccum = 0, smoothAmp = 0, timeBuf = null;
@@ -278,6 +280,7 @@ async function pollStatus() {
     const r = await fetch('/api/status');
     if (!r.ok) return;
     const d = await r.json();
+    if (typeof d.webrtc === 'boolean') serverHasWebRTC = d.webrtc;
     $('sink').textContent = `音源：${d.active_sink || '未知'} · 在线 ${d.clients} 台`;
     if (d.urls) $('urls').innerHTML = d.urls.map(u => `${u.url} (${u.iface})`).join('<br>');
   } catch (_) {}
@@ -290,6 +293,7 @@ function applyVol(v) {
   $('volVal').textContent = v + '%';
   $('mute').textContent = v === 0 ? '恢复' : '静音';
   if (gain) gain.gain.value = v / 100;
+  if (audioEl && isIOS) audioEl.muted = v === 0;
 }
 $('vol').oninput = () => applyVol(Number($('vol').value));
 $('mute').onclick = () => {
@@ -298,14 +302,24 @@ $('mute').onclick = () => {
   else applyVol(savedVol || 100);
 };
 
+function applyJitterTarget(ms) {
+  if (!rtcReceiver) return;
+  try {
+    if ('jitterBufferTarget' in rtcReceiver) rtcReceiver.jitterBufferTarget = ms;
+    if ('playoutDelayHint' in rtcReceiver) rtcReceiver.playoutDelayHint = ms / 1000;
+  } catch (_) {}
+}
+
 $('lat').onclick = (e) => {
   const b = e.target.closest('button[data-ms]');
   if (!b) return;
   $('lat').querySelectorAll('button').forEach(x => x.classList.remove('active'));
   b.classList.add('active');
   targetMs = Number(b.dataset.ms);
-  if (ringCore) ringCore.setTargetMs(targetMs);
-  if (srcNode && srcNode.port) srcNode.port.postMessage({ targetMs });
+  applyJitterTarget(targetMs);
+  const wsTarget = Math.max(30, targetMs);
+  if (ringCore) ringCore.setTargetMs(wsTarget);
+  if (srcNode && srcNode.port) srcNode.port.postMessage({ targetMs: wsTarget });
 };
 
 function onPcm(ab) {
@@ -322,7 +336,154 @@ function onPcm(ab) {
   }
 }
 
-function connect() {
+function closeWebRTC() {
+  clearTimeout(rtcTimeout);
+  clearInterval(statsTimer);
+  statsTimer = null;
+  if (mediaSrc) { try { mediaSrc.disconnect(); } catch (_) {} mediaSrc = null; }
+  if (audioEl) {
+    try { audioEl.pause(); audioEl.srcObject = null; } catch (_) {}
+    audioEl = null;
+  }
+  if (pc) { try { pc.close(); } catch (_) {} pc = null; }
+  rtcReceiver = null;
+  prevRtcBytes = prevRtcTime = prevJbDelay = prevJbCount = 0;
+}
+
+async function pollRtcStats() {
+  if (!pc || !running) return;
+  try {
+    const stats = await pc.getStats();
+    stats.forEach((r) => {
+      if (r.type === 'inbound-rtp' && r.kind === 'audio') {
+        const now = r.timestamp || performance.now();
+        if (prevRtcTime > 0 && now > prevRtcTime && typeof r.bytesReceived === 'number') {
+          const kbps = Math.round(((r.bytesReceived - prevRtcBytes) * 8) / (now - prevRtcTime));
+          if (kbps >= 0) $('kbps').textContent = `速率 ${kbps} kbps`;
+        }
+        prevRtcBytes = r.bytesReceived || 0;
+        prevRtcTime = now;
+
+        if (typeof r.jitterBufferDelay === 'number' && typeof r.jitterBufferEmittedCount === 'number') {
+          const dDelay = r.jitterBufferDelay - prevJbDelay;
+          const dCount = r.jitterBufferEmittedCount - prevJbCount;
+          if (dCount > 0 && prevJbCount > 0) {
+            const ms = Math.max(0, Math.round((dDelay / dCount) * 1000));
+            $('buf').textContent = `缓冲 ${ms} ms`;
+          }
+          prevJbDelay = r.jitterBufferDelay;
+          prevJbCount = r.jitterBufferEmittedCount;
+        }
+      }
+    });
+  } catch (_) {}
+}
+
+async function connectWebRTC() {
+  if (!running) return;
+  closeWebRTC();
+  setState('◔ WebRTC 连接中', 'warn');
+
+  let connectedOnce = false;
+  const fallbackToWS = async () => {
+    if (!running || connectedOnce) return;
+    closeWebRTC();
+    await startWsPipeline();
+  };
+
+  try {
+    pc = new RTCPeerConnection({ iceServers: [] });
+    pc.addTransceiver('audio', { direction: 'recvonly' });
+
+    pc.ontrack = (ev) => {
+      if (!running || !ctx) return;
+      const stream = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
+      rtcReceiver = ev.receiver;
+      applyJitterTarget(targetMs);
+
+      audioEl = document.createElement('audio');
+      audioEl.playsInline = true;
+      audioEl.autoplay = true;
+      audioEl.srcObject = stream;
+
+      if (isIOS) {
+        audioEl.muted = Number($('vol').value) === 0;
+        audioEl.play().catch(() => {});
+        try {
+          mediaSrc = ctx.createMediaStreamSource(stream);
+          mediaSrc.connect(analyser);
+        } catch (_) {}
+      } else {
+        // Chrome requires an attached <audio> element to pump remote WebRTC tracks
+        audioEl.muted = true;
+        audioEl.play().catch(() => {});
+        mediaSrc = ctx.createMediaStreamSource(stream);
+        mediaSrc.connect(gain);
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (!pc || !running) return;
+      const st = pc.connectionState;
+      if (st === 'connected') {
+        connectedOnce = true;
+        clearTimeout(rtcTimeout);
+        setState('● 播放中', 'ok');
+        $('eng').textContent = 'WebRTC · Opus';
+        pollStatus();
+        clearInterval(statsTimer);
+        statsTimer = setInterval(pollRtcStats, 500);
+      } else if (st === 'failed' || st === 'disconnected' || st === 'closed') {
+        if (!connectedOnce) {
+          fallbackToWS();
+        } else {
+          closeWebRTC();
+          setState('◔ 重连中', 'warn');
+          retryTimer = setTimeout(connectWebRTC, 800);
+        }
+      }
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+
+    if (pc.iceGatheringState !== 'complete') {
+      await new Promise((resolve) => {
+        const t = setTimeout(resolve, 800);
+        pc.onicegatheringstatechange = () => {
+          if (pc && pc.iceGatheringState === 'complete') { clearTimeout(t); resolve(); }
+        };
+      });
+    }
+
+    const resp = await fetch('/api/webrtc/offer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sdp: pc.localDescription.sdp, type: pc.localDescription.type }),
+    });
+    if (!resp.ok) throw new Error('WebRTC offer rejected');
+    const answer = await resp.json();
+    if (!running || !pc) return;
+    await pc.setRemoteDescription(answer);
+
+    rtcTimeout = setTimeout(() => {
+      if (running && (!pc || pc.connectionState !== 'connected')) fallbackToWS();
+    }, 3500);
+  } catch (_) {
+    fallbackToWS();
+  }
+}
+
+async function startWsPipeline() {
+  if (!running || !ctx) return;
+  if (!srcNode) {
+    srcNode = await createStreamNode();
+    srcNode.connect(gain);
+  }
+  connectWS();
+}
+
+function connectWS() {
   if (!running) return;
   setState('◔ 连接中', 'warn');
   ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`);
@@ -331,7 +492,7 @@ function connect() {
   ws.onmessage = (e) => { if (e.data instanceof ArrayBuffer) onPcm(e.data); };
   ws.onerror = () => setState('✕ 连接异常', 'err');
   ws.onclose = () => {
-    if (running) { setState('◔ 重连中', 'warn'); retryTimer = setTimeout(connect, 1000); }
+    if (running) { setState('◔ 重连中', 'warn'); retryTimer = setTimeout(connectWS, 1000); }
     else setState('○ 已停止', '');
   };
 }
@@ -435,13 +596,14 @@ function draw() {
 draw();
 
 async function createStreamNode() {
+  const wsTarget = Math.max(30, targetMs);
   if (ctx.audioWorklet) {
     try {
       workletUrl = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'application/javascript' }));
       await ctx.audioWorklet.addModule(workletUrl);
       const node = new AudioWorkletNode(ctx, 'ring-player', {
         numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
-        processorOptions: { targetMs, outRate: ctx.sampleRate }
+        processorOptions: { targetMs: wsTarget, outRate: ctx.sampleRate }
       });
       node.port.onmessage = (e) => {
         if (e.data && typeof e.data.bufMs === 'number') $('buf').textContent = `缓冲 ${e.data.bufMs} ms`;
@@ -451,7 +613,7 @@ async function createStreamNode() {
     } catch (_) {}
   }
   // 局域网纯 HTTP 回退：同款连续环形缓冲 + 硬件采样率对齐 + 自适应时钟平滑
-  ringCore = makeRingCore(targetMs, ctx.sampleRate);
+  ringCore = makeRingCore(wsTarget, ctx.sampleRate);
   const node = ctx.createScriptProcessor(512, 0, 2);
   let tick = 0;
   node.onaudioprocess = (e) => {
@@ -469,6 +631,7 @@ $('toggle').onclick = async () => {
   if (running) {
     running = false;
     clearTimeout(retryTimer);
+    closeWebRTC();
     if (ws) { try { ws.close(); } catch (_) {} ws = null; }
     if (srcNode) { try { srcNode.disconnect(); } catch (_) {} srcNode = null; }
     if (ctx) { try { ctx.close(); } catch (_) {} ctx = null; }
@@ -479,7 +642,7 @@ $('toggle').onclick = async () => {
     $('toggle').classList.remove('playing');
     $('buf').textContent = '缓冲 -- ms';
     $('kbps').textContent = '速率 -- kbps';
-    $('eng').textContent = '48kHz PCM';
+    $('eng').textContent = serverHasWebRTC ? 'WebRTC · Opus' : '48kHz PCM';
     setState('○ 已停止', '');
     return;
   }
@@ -487,7 +650,6 @@ $('toggle').onclick = async () => {
   ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: RATE, latencyHint: 'interactive' });
   await ctx.resume();
 
-  srcNode = await createStreamNode();
   gain = ctx.createGain();
   gain.gain.value = Number($('vol').value) / 100;
 
@@ -502,7 +664,6 @@ $('toggle').onclick = async () => {
   analyser = ctx.createAnalyser();
   analyser.fftSize = 256;
 
-  srcNode.connect(gain);
   gain.connect(limiter);
   limiter.connect(analyser);
   analyser.connect(ctx.destination);
@@ -510,7 +671,12 @@ $('toggle').onclick = async () => {
   $('toggle').textContent = '停止收听';
   $('toggle').classList.add('playing');
   try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (_) {}
-  connect();
+
+  if (serverHasWebRTC && typeof RTCPeerConnection !== 'undefined') {
+    connectWebRTC();
+  } else {
+    await startWsPipeline();
+  }
 };
 </script>
 </body>

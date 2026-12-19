@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-LAN Phone Speaker — Live System Audio Tap -> WebSocket PCM -> Phone Web Audio Player.
+LAN Phone Speaker — Live System Audio Tap -> WebRTC (UDP + Opus) / WebSocket PCM -> Phone Browser.
 
 Backends:
   - Linux: PipeWire (pw-record / wpctl)
@@ -19,8 +19,10 @@ Optional virtual-sink mode (--virtual-sink, Linux PipeWire only):
 import argparse
 import asyncio
 from collections import deque
+import fractions
 import io
 import json
+import re
 import signal
 import socket
 import subprocess
@@ -35,6 +37,18 @@ IS_WINDOWS = sys.platform == "win32"
 
 if IS_WINDOWS:
     import win_audio
+
+try:
+    from av import AudioFrame
+    from aiortc import (
+        MediaStreamTrack,
+        RTCConfiguration,
+        RTCPeerConnection,
+        RTCSessionDescription,
+    )
+    HAS_WEBRTC = True
+except ImportError:
+    HAS_WEBRTC = False
 
 VIRTUAL_SINK_NAME = "lan_phone_speaker"
 VIRTUAL_SINK_DESC = "局域网手机音响"
@@ -194,10 +208,46 @@ def create_virtual_sink(node_name: str, description: str) -> int:
     raise RuntimeError(f"PipeWire virtual sink '{node_name}' was not registered.")
 
 
+def _tune_opus_sdp(sdp: str) -> str:
+    """Ensure Opus SDP advertises stereo, FEC, and low ptime."""
+    m = re.search(r"a=rtpmap:(\d+)\s+opus/48000/2", sdp, re.IGNORECASE)
+    if not m:
+        return sdp
+    pt = m.group(1)
+    fmtp_prefix = f"a=fmtp:{pt} "
+    desired = [
+        ("stereo", "1"),
+        ("sprop-stereo", "1"),
+        ("useinbandfec", "1"),
+        ("minptime", "10"),
+        ("maxaveragebitrate", "128000"),
+    ]
+    lines = sdp.splitlines()
+    found_fmtp = False
+    for i, line in enumerate(lines):
+        if line.startswith(fmtp_prefix):
+            found_fmtp = True
+            params = line[len(fmtp_prefix) :]
+            for k, v in desired:
+                if f"{k}=" not in params:
+                    params = f"{params};{k}={v}" if params else f"{k}={v}"
+            lines[i] = f"{fmtp_prefix}{params}"
+            break
+    if not found_fmtp:
+        rtpmap_line = f"a=rtpmap:{pt}"
+        for i, line in enumerate(lines):
+            if line.startswith(rtpmap_line):
+                params = ";".join(f"{k}={v}" for k, v in desired)
+                lines.insert(i + 1, f"{fmtp_prefix}{params}")
+                break
+    return "\r\n".join(lines) + "\r\n"
+
+
 class AudioBroadcaster:
     def __init__(self, target_sink: Optional[str] = None) -> None:
         self.target_sink = target_sink  # None => follow current default sink automatically
         self.clients: Set[web.WebSocketResponse] = set()
+        self.rtc_queues: Set[asyncio.Queue[bytes]] = set()
         self.proc: Optional[asyncio.subprocess.Process] = None
         self._win_cap = None
         self._queue: Optional[asyncio.Queue[bytes]] = None
@@ -205,13 +255,29 @@ class AudioBroadcaster:
         self.virtual_sink_id: Optional[int] = None
         self.prev_default_sink: Optional[Union[int, str]] = None
 
+    @property
+    def client_count(self) -> int:
+        return len(self.clients) + len(self.rtc_queues)
+
+    @property
+    def has_clients(self) -> bool:
+        return bool(self.clients or self.rtc_queues)
+
+    def add_rtc_queue(self) -> asyncio.Queue[bytes]:
+        q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=3)
+        self.rtc_queues.add(q)
+        return q
+
+    def remove_rtc_queue(self, q: asyncio.Queue[bytes]) -> None:
+        self.rtc_queues.discard(q)
+
     async def start(self) -> None:
         if IS_WINDOWS:
             loop = asyncio.get_running_loop()
             self._queue = asyncio.Queue(maxsize=3)
 
             def _enqueue(chunk: bytes) -> None:
-                if not self.clients or self._queue is None:
+                if not self.has_clients or self._queue is None:
                     return
                 if self._queue.full():
                     try:
@@ -224,7 +290,7 @@ class AudioBroadcaster:
                     pass
 
             def _on_chunk(chunk: bytes) -> None:
-                if self.clients:
+                if self.has_clients:
                     loop.call_soon_threadsafe(_enqueue, chunk)
 
             self._win_cap = win_audio.WasapiLoopbackCapture(
@@ -260,6 +326,20 @@ class AudioBroadcaster:
         self._task = asyncio.create_task(self._pump_pipewire())
 
     async def _broadcast(self, data: bytes) -> None:
+        # Push to WebRTC Opus tracks (non-blocking, drop oldest to cap latency)
+        if self.rtc_queues:
+            for q in list(self.rtc_queues):
+                if q.full():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    q.put_nowait(data)
+                except asyncio.QueueFull:
+                    pass
+
+        # Push to WebSocket PCM clients
         if not self.clients:
             return
         targets = list(self.clients)
@@ -320,6 +400,35 @@ class AudioBroadcaster:
                 self.proc.kill()
 
 
+if HAS_WEBRTC:
+    class LiveAudioTrack(MediaStreamTrack):
+        """Feeds live 48kHz stereo s16le PCM frames into aiortc's Opus RTP pipeline."""
+
+        kind = "audio"
+
+        def __init__(self, broadcaster: AudioBroadcaster) -> None:
+            super().__init__()
+            self._broadcaster = broadcaster
+            self._queue = broadcaster.add_rtc_queue()
+            self._pts = 0
+            self._time_base = fractions.Fraction(1, SAMPLE_RATE)
+
+        async def recv(self) -> AudioFrame:
+            data = await self._queue.get()
+            n_samples = len(data) // BYTES_PER_FRAME
+            frame = AudioFrame(format="s16", layout="stereo", samples=n_samples)
+            frame.planes[0].update(data)
+            frame.sample_rate = SAMPLE_RATE
+            frame.pts = self._pts
+            frame.time_base = self._time_base
+            self._pts += n_samples
+            return frame
+
+        def stop(self) -> None:
+            self._broadcaster.remove_rtc_queue(self._queue)
+            super().stop()
+
+
 def _format_sink_label(sink_id: Optional[Union[int, str]], desc: str) -> str:
     if isinstance(sink_id, int):
         return f"{desc} (id={sink_id})"
@@ -337,6 +446,7 @@ async def run_server(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     broadcaster = AudioBroadcaster(target_sink=None)
+    rtc_peers: Set["RTCPeerConnection"] = set()
     logs: deque[str] = deque(maxlen=5)
     is_tty = sys.stdout.isatty()
 
@@ -363,13 +473,14 @@ async def run_server(args: argparse.Namespace) -> None:
         active_desc = VIRTUAL_SINK_DESC if args.virtual_sink else sink_desc
         active_id = broadcaster.virtual_sink_id if args.virtual_sink else sink_id
         mode_label = "虚拟声卡（仅手机发声）" if args.virtual_sink else "自动跟随电脑当前输出"
+        proto_label = "WebRTC Opus (UDP) + PCM 回退" if HAS_WEBRTC else "48kHz 立体声无损 PCM"
         lines = []
         lines.append("================================================")
         lines.append("  🔊 局域网手机音响 (LAN Phone Speaker)")
         lines.append("================================================")
         lines.append(f"  模式：{mode_label}")
         lines.append(f"  音源：{_format_sink_label(active_id, active_desc)}")
-        lines.append(f"  在线：{len(broadcaster.clients)} 台设备 | 48kHz 立体声无损 PCM")
+        lines.append(f"  在线：{broadcaster.client_count} 台设备 | {proto_label}")
         lines.append("")
         if qr_text:
             lines.append("  📱 手机连同一局域网，扫码直接打开：")
@@ -427,10 +538,79 @@ async def run_server(args: argparse.Namespace) -> None:
             "active_sink_id": broadcaster.virtual_sink_id if args.virtual_sink else sink_id,
             "sample_rate": SAMPLE_RATE,
             "channels": CHANNELS,
-            "clients": len(broadcaster.clients),
+            "webrtc": HAS_WEBRTC,
+            "clients": broadcaster.client_count,
             "urls": [{"iface": iface, "url": f"http://{ip}:{args.port}"} for iface, ip in lan_ips],
             "primary_url": primary_url,
         })
+
+    async def handle_webrtc_offer(request: web.Request) -> web.Response:
+        if not HAS_WEBRTC:
+            return web.json_response({"error": "WebRTC not available"}, status=503)
+        try:
+            body = await request.json()
+            offer = RTCSessionDescription(sdp=body["sdp"], type=body["type"])
+        except Exception:
+            return web.json_response({"error": "Invalid SDP offer"}, status=400)
+
+        pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=[]))
+        track = LiveAudioTrack(broadcaster)
+        pc.addTrack(track)
+        rtc_peers.add(pc)
+        remote = request.remote or "unknown"
+        cleaned = False
+
+        async def _cleanup_peer() -> None:
+            nonlocal cleaned
+            if cleaned:
+                return
+            cleaned = True
+            track.stop()
+            rtc_peers.discard(pc)
+            try:
+                await pc.close()
+            except Exception:
+                pass
+            add_log(f"WebRTC 已断开 {remote}（当前在线 {broadcaster.client_count} 台）")
+
+        @pc.on("connectionstatechange")
+        async def _on_state_change() -> None:
+            state = pc.connectionState
+            if state == "connected":
+                add_log(f"WebRTC 已接入 {remote}（当前在线 {broadcaster.client_count} 台）")
+            elif state in ("failed", "closed", "disconnected"):
+                await _cleanup_peer()
+
+        try:
+            await pc.setRemoteDescription(offer)
+            answer = await pc.createAnswer()
+            tuned_answer = RTCSessionDescription(
+                sdp=_tune_opus_sdp(answer.sdp),
+                type=answer.type,
+            )
+            await pc.setLocalDescription(tuned_answer)
+
+            # Wait briefly for local LAN ICE candidates to finish gathering
+            if pc.iceGatheringState != "complete":
+                done = asyncio.Event()
+
+                @pc.on("icegatheringstatechange")
+                def _on_ice_state() -> None:
+                    if pc.iceGatheringState == "complete":
+                        done.set()
+
+                try:
+                    await asyncio.wait_for(done.wait(), timeout=1.5)
+                except asyncio.TimeoutError:
+                    pass
+
+            return web.json_response({
+                "sdp": pc.localDescription.sdp,
+                "type": pc.localDescription.type,
+            })
+        except Exception as exc:
+            await _cleanup_peer()
+            return web.json_response({"error": str(exc)}, status=500)
 
     async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         sock = request.transport.get_extra_info("socket") if request.transport else None
@@ -442,13 +622,13 @@ async def run_server(args: argparse.Namespace) -> None:
         ws = web.WebSocketResponse(heartbeat=15, compress=False)
         await ws.prepare(request)
         broadcaster.clients.add(ws)
-        add_log(f"设备已接入 {request.remote}（当前在线 {len(broadcaster.clients)} 台）")
+        add_log(f"设备已接入 {request.remote}（当前在线 {broadcaster.client_count} 台）")
         try:
             async for _msg in ws:
                 pass
         finally:
             broadcaster.clients.discard(ws)
-            add_log(f"设备已断开 {request.remote}（当前在线 {len(broadcaster.clients)} 台）")
+            add_log(f"设备已断开 {request.remote}（当前在线 {broadcaster.client_count} 台）")
         return ws
 
     app = web.Application()
@@ -456,6 +636,7 @@ async def run_server(args: argparse.Namespace) -> None:
     app.router.add_get("/qr", handle_qr_page)
     app.router.add_get("/qr.svg", handle_qr_svg)
     app.router.add_get("/api/status", handle_status)
+    app.router.add_post("/api/webrtc/offer", handle_webrtc_offer)
     app.router.add_get("/ws", handle_ws)
 
     runner = web.AppRunner(app)
@@ -508,6 +689,9 @@ async def run_server(args: argparse.Namespace) -> None:
         except asyncio.CancelledError:
             pass
         print("\n[Cleanup] 正在停止音频服务...", flush=True)
+        if rtc_peers:
+            await asyncio.gather(*(pc.close() for pc in list(rtc_peers)), return_exceptions=True)
+            rtc_peers.clear()
         await broadcaster.stop()
         await runner.cleanup()
         if args.virtual_sink:

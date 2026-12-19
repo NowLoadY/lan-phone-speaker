@@ -477,6 +477,12 @@ class WasapiLoopbackCapture:
     def _run_loop(self) -> None:
         com_init = ole32.CoInitializeEx(None, COINIT_MULTITHREADED)
         should_uninit = com_init in (0, 1)
+        winmm = None
+        try:
+            winmm = ctypes.WinDLL("winmm")
+            winmm.timeBeginPeriod(1)
+        except Exception:
+            winmm = None
         enum_ptr = None
         try:
             enum_ptr = _create_enumerator()
@@ -630,6 +636,11 @@ class WasapiLoopbackCapture:
                     _release(dev_ptr)
         finally:
             _release(enum_ptr)
+            if winmm is not None:
+                try:
+                    winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
             if should_uninit:
                 ole32.CoUninitialize()
 
